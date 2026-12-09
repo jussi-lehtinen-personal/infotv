@@ -395,11 +395,16 @@ function parseSquad(row) {
   if (!row) return null;
   let cards = [];
   try { cards = JSON.parse(row.cards || '[]'); } catch { cards = []; }
+  let roundStart = null;
+  try { roundStart = JSON.parse(row.roundStart || 'null'); } catch { roundStart = null; }
   return {
     cards, captainId: row.captainId || null,
     seasonId: row.seasonId, roundNo: row.roundNo,
     bank: row.bank != null ? Number(row.bank) : null,
-    roundStart: (() => { try { return JSON.parse(row.roundStart || 'null'); } catch { return null; } })(),
+    roundStart,
+    hasPlayedGame: row.hasPlayedGame == null
+      ? null
+      : row.hasPlayedGame === true || row.hasPlayedGame === 'true',
     transfersUsedThisRound: row.transfersUsedThisRound || 0,
     updatedAt: row.updatedAt,
   };
@@ -407,6 +412,24 @@ function parseSquad(row) {
 
 async function getSquad(userId) {
   return parseSquad(await getEntity(T.squads, userId, 'current'));
+}
+
+// Account-level played-game history. Newer seasons have per-account lineup snapshots;
+// older settled rounds are recovered from that account's own score rows.
+async function managerHasPlayedBefore(seasonId, userId, roundNo, rounds, season) {
+  const snapshots = await listByPartition(T.lineups, `${seasonId}|${userId}`);
+  if (snapshots.some((row) => Number(row.round) < roundNo)) return true;
+
+  const earlierRounds = rounds
+    .filter((row) => Number(row.rowKey) < roundNo)
+    .sort((a, b) => Number(b.rowKey) - Number(a.rowKey));
+  for (const row of earlierRounds) {
+    const score = await getEntity(T.scores, `${seasonId}|${row.rowKey}`, userId);
+    if (!score || !score.cards) continue;
+    const games = await getRoundGames(seasonId, Number(row.rowKey));
+    if (games.some((game) => hasResult(game) && gameStarted(game, season))) return true;
+  }
+  return false;
 }
 
 // Validate + persist a squad. Rules (LOCKED): exactly squadSize cards, ≤ maxPlayers
@@ -507,22 +530,11 @@ async function saveSquad(userId, cardIds, captainId, nickname) {
   if (bank < 0) throw badRequest('Budjetti ei riitä.');
   const squadCards = cardIds.map((id) => ({ id, buyPrice: prevBuy[id] != null ? prevBuy[id] : curPrice(id) }));
 
-  // Transfers: every card ADDED costs a transfer; removals are free. Counted
-  // CUMULATIVELY across the round (each add vs the previous save), so re-picking the
-  // same slot twice costs two transfers — you can't dodge it by editing the same
-  // slot. transfersPerRound are free; extras are ALLOWED but cost TRANSFER_PENALTY
-  // points each at settlement. The round-start snapshot rolls when the round advances.
-  //
-  // FREE UNTIL KICKOFF (2026-09-03, user-requested): edits cost NOTHING while
-  // `roundStarted` is false — i.e. until one of the cards you currently hold has a
-  // game that has actually kicked off (same `roundStarted` signal the captain lock
-  // above uses). This matches the captain/trade-lock philosophy (free exploration
-  // pre-kickoff, real economy after) and fixes a launch-week complaint: assembling
-  // your first squad, then tweaking a pick before ANY game had started, was silently
-  // burning one of the 5 free transfers (the previous rule counted every add once the
-  // squad had EVER been complete, even seconds after finishing it, round untouched).
-  // roundStarted is irreversible for a manager once true (their held card's game stays
-  // "started"), so this can't be gamed by juggling cards back below 5.
+  // Transfers are free until THIS MANAGER has had a game played in Ahmaliiga. After
+  // that, every added card costs one transfer, counted cumulatively across the round.
+  // The account marker persists between rounds; old accounts are backfilled from their
+  // own lineup snapshots / score rows. The first transfersPerRound are free; extras
+  // cost TRANSFER_PENALTY points each at settlement.
   const roundStart = prev && prev.roundNo === curRound
     ? (Array.isArray(prev.roundStart) ? prev.roundStart : (prev.cards || []).map((c) => c.id))
     : prev ? (prev.cards || []).map((c) => c.id)
@@ -530,7 +542,11 @@ async function saveSquad(userId, cardIds, captainId, nickname) {
   const prevIds = prev && prev.roundNo === curRound ? (prev.cards || []).map((c) => c.id) : roundStart;
   const prevUsed = prev && prev.roundNo === curRound ? (Number(prev.transfersUsedThisRound) || 0) : 0;
   const addsNow = cardIds.filter((id) => !prevIds.includes(id)).length; // cards brought in since the last save
-  const transfersUsed = roundStarted ? prevUsed + addsNow : prevUsed;
+  const hasPlayedBefore = prev && prev.hasPlayedGame != null
+    ? prev.hasPlayedGame
+    : await managerHasPlayedBefore(season.rowKey, userId, curRound, rounds, season);
+  const hasPlayedGame = hasPlayedBefore || roundStarted;
+  const transfersUsed = hasPlayedGame ? prevUsed + addsNow : prevUsed;
 
   await ensureManager(userId, nickname);
   const row = {
@@ -538,6 +554,7 @@ async function saveSquad(userId, cardIds, captainId, nickname) {
     seasonId: season.rowKey, roundNo: curRound,
     cards: JSON.stringify(squadCards), captainId, bank,
     roundStart: JSON.stringify(roundStart),
+    hasPlayedGame,
     transfersUsedThisRound: transfersUsed, updatedAt: new Date().toISOString(),
   };
   await upsertEntity(T.squads, row);

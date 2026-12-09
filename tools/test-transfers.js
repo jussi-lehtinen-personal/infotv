@@ -1,13 +1,9 @@
-// Hermetic test for the transfer limit + penalty ("free until kickoff, then 5 free
-// swaps/round, extra = -5"). Azurite only.
+// Hermetic test for the account's first played game, 5 free transfers per round, and the
+// -5 point penalty for each extra transfer. Azurite only.
 //
-// 2026-09-03 (user report, Rautakorpi): editing a squad you'd already completed — even
-// BEFORE any game had kicked off — silently burned one of the 5 free transfers. Fixed:
-// transfers now only start counting once one of the manager's HELD cards' games has
-// actually kicked off (`roundStarted`, same signal the captain lock uses), mirroring the
-// captain/trade-lock philosophy of "free exploration pre-kickoff, real economy after".
-// This test proves BOTH halves: (1) a post-completion swap before kickoff is FREE, (2) once
-// a held card's game has kicked off, transfers escalate 1..6 and the 6th costs -5 at settle.
+// Transfers are free until the account has had its first game, then count in every round.
+// This test proves the first-round transition: (1) a swap before the account's first game
+// is FREE, (2) after a held card's game kicks off, the 6th transfer costs -5 at settle.
 
 process.env.TABLES_CONNECTION_STRING = 'UseDevelopmentStorage=true';
 process.env.TP_PROXY_URL = 'http://127.0.0.1:1';
@@ -58,8 +54,7 @@ const dayBefore = (dateStr) => new Date(new Date(String(dateStr).replace(' ', 'T
   assert(build.transfersUsed === 0 && build.freeTransfers === ECON.transfersPerRound, `round-0 build is free (used ${build.transfersUsed}, free ${build.freeTransfers})`);
   assert(ECON.transfersPerRound === 5, `free allowance is 5 (ECON.transfersPerRound=${ECON.transfersPerRound})`);
 
-  // THE FIX: swap a non-captain slot BEFORE any held card's game has kicked off — must
-  // stay free, even though the squad was already complete once.
+  // Swap a non-captain slot before any held card's game has kicked off - it stays free.
   squad = [squad[0], teamsCheap[4].rowKey, squad[2], squad[3], squad[4]];
   const preKickoff = await saveSquad(U, squad, captain, 'T');
   assert(preKickoff.transfersUsed === 0, `swap BEFORE kickoff is free (used ${preKickoff.transfersUsed})`);
@@ -67,7 +62,7 @@ const dayBefore = (dateStr) => new Date(new Date(String(dateStr).replace(' ', 'T
   // ---- Advance the sim clock to/past Edustus's game — roundStarted flips true ----
   await upsertEntity('AhmaliigaSeason', { ...(await getActiveSeason()), simDate: String(edGame.date).slice(0, 10) });
 
-  // 6 more swaps of a non-captain slot, cycling through team ids (reuse is fine — each
+  // 6 more swaps of a non-captain slot, cycling through team ids (reuse is fine - each
   // "bring in a card not in the PREVIOUS save" counts once). Picks the cheapest candidate
   // that fits the budget so this stays valid however seed prices change.
   const used = [];
