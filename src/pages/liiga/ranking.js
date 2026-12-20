@@ -78,6 +78,11 @@ const RoundCard = ({ j, defaultOpen }) => {
         <Box sx={{ flex: 1, minWidth: 0 }}>
           <Typography sx={{ fontWeight: 800, fontSize: 15, color: "text.primary", lineHeight: 1.3 }}>Jakso {j.no + 1}</Typography>
           <Typography sx={{ fontSize: 12, color: "text.disabled" }}>{fmtShort(j.startDate)}–{fmtShort(j.endDate)} · {games.length} ottelua</Typography>
+          {j.merged && (
+            <Typography sx={{ fontSize: 12, fontWeight: 700, color: "primary.main" }}>
+              Yhdistetty jakso{j.provisional ? " · alustava" : ""}
+            </Typography>
+          )}
         </Box>
         <Box sx={{ px: 1, py: 0.35, borderRadius: "999px", fontSize: 11, fontWeight: 800, flexShrink: 0,
               bgcolor: j.settled || j.pending ? "rgba(var(--color-primary-rgb),0.15)" : "rgba(255,255,255,0.06)",

@@ -109,10 +109,10 @@ app.http('manageAhmaliiga', {
       }
 
       // LIVE (Phase 2): pull the game schedule (+ team ids) from the Worker.
-      if (action === 'syncGames') {
+      if (action === 'syncGames' || action === 'schedule') {
         const season = await getActiveSeason();
         if (!season) return { status: 400, jsonBody: { error: 'Ei aktiivista kautta.' } };
-        const result = await syncSeasonGames(season.rowKey);
+        const result = await syncSeasonGames(season.rowKey, action === 'schedule' ? body : null);
         return { jsonBody: { ok: true, ...result } };
       }
 
@@ -272,7 +272,7 @@ app.http('manageAhmaliiga', {
       return { status: 400, jsonBody: { error: `Tuntematon action: ${action}` } };
     } catch (err) {
       context.log('manageAhmaliiga failed: ' + (err && err.stack || err));
-      return { status: 500, jsonBody: { error: String(err && err.message || err) } };
+      return { status: err?.code === 400 ? 400 : 500, jsonBody: { error: String(err && err.message || err) } };
     }
   },
 });
