@@ -1,7 +1,7 @@
 const crypto = require('crypto');
 const { getEntity, upsertEntity, insertEntity, deleteEntity, listByPartition, listEntities, transact, updateEntityIfMatch } = require('./tables');
 const { avatarUrl } = require('./blob');
-const { canPlan, editable, planSchedule } = require('./roundSchedule');
+const { canPlan, beforeLock, planSchedule } = require('./roundSchedule');
 const { workerGet } = require('./worker');
 const { computeRoundPoints, teamKey, isPlayerEligible } = require('./roundResults');
 const { posName, SCORING } = require('./scoring');
@@ -1267,7 +1267,6 @@ async function previousRankMap(seasonId, scope, round) {
 // its winner and, if authed, the signed-in manager's points/rank that round.
 async function getRoundList(seasonId, userId) {
   const rounds = await getRounds(seasonId);
-  const settings = scheduleSettings(rounds);
   const managers = await listManagers();
   const nick = {};
   for (const m of managers) nick[m.userId] = m.nickname;
@@ -1289,7 +1288,7 @@ async function getRoundList(seasonId, userId) {
     out.push({
       no, startDate: j.startDate || '', endDate: j.endDate || '',
       status: j.status || 'open', settled, winner, me, games, merged: !!j.merged,
-      provisional: !!j.merged && !settings.choices[j.startDate] && helsinkiMs(j.startDate) > Date.now() + 86400000,
+      provisional: !!j.merged && beforeLock(j.startDate, Date.now(), helsinkiMs),
       // Played but waiting for late results: the list must not label it "Tulossa".
       pending: j.status === 'pending',
       settleDeadline: j.settleDeadline || null,
@@ -1654,44 +1653,6 @@ const NO_RESULT_RE = /leijonaliiga/i;
 // stay in the season cache and on the Ottelut pages.
 const isSmallArea = (g) => !!g.smallArea;
 
-function scheduleSettings(rounds) {
-  return { enabled: true, limit: 3, choices: {}, history: [],
-    ...JSON.parse(rounds[0]?.scheduleJson || '{}') };
-}
-
-function scheduleView(season, rounds) {
-  if (!season || !canPlan(season)) return null;
-  const settings = scheduleSettings(rounds);
-  const now = Date.now();
-  return { ...settings, rounds: rounds.filter(r => editable(r, season, now, helsinkiMs)).map(r => ({
-    start: r.startDate, end: r.endDate, no: Number(r.rowKey), merged: !!r.merged,
-    count: r.fixtureCount, choice: settings.choices[r.startDate] || 'auto',
-  })) };
-}
-
-function changeSchedule(settings, change, season, rounds, now) {
-  if (!change) return;
-  if (!canPlan(season) || change.season !== season.rowKey || change.revision !== settings.revision)
-    throw badRequest('Ohjelma on muuttunut. Päivitä näkymä.');
-  if (change.mode === 'settings') {
-    if (!Number.isInteger(change.limit) || change.limit < 0 || change.limit > 99 || typeof change.enabled !== 'boolean')
-      throw badRequest('Anna ottelurajaksi kokonaisluku 0–99.');
-    settings.limit = change.limit;
-    settings.enabled = change.enabled;
-    return;
-  }
-  const i = rounds.findIndex(r => r.startDate === change.start);
-  const r = rounds[i], next = rounds[i+1];
-  if (!r || !editable(r, season, now, helsinkiMs)) throw badRequest('Jakso on jo vahvistettu.');
-  const choices = settings.choices;
-  if (change.mode === 'auto') delete choices[r.startDate];
-  else if (change.mode === 'lock') choices[r.startDate] = r.merged ? 'merge' : 'single';
-  else if (change.mode === 'split' && r.merged) choices[r.startDate] = 'single';
-  else if (change.mode === 'merge' && !r.merged && next && !next.merged && !choices[next.startDate])
-    choices[r.startDate] = 'merge';
-  else throw badRequest('Tätä jaksoa ei voi yhdistää tai erottaa.');
-}
-
 // Keep the original season|round partition and game ID. A moved game must
 // exist at its destination before the old copy can be removed. Never clear
 // a partition: a concurrent writer may already have added another game.
@@ -1724,53 +1685,24 @@ async function writeFixtures(byPart, existing, publish) {
   });
 }
 
-async function publishSchedule(id, previous, rounds, byPart, oldGames, settings, now) {
-  const events = [];
-  const before = new Map(previous.map(r => [r.startDate, r]));
-  const after = new Map(rounds.map(r => [r.startDate, r]));
-  for (const r of previous) if (r.merged && !after.get(r.startDate)?.merged)
-    events.push('Erotettu ' + r.startDate + ' – ' + r.endDate);
-  const oldDates = new Map(oldGames.map(g => [g.rowKey, g.date]));
+// Update only changed future windows. Retain the current and settled rows.
+function scheduleActions(previous, rounds) {
   const actions = [];
-  const revision = crypto.randomUUID();
-  for (const [i,r] of rounds.entries()) {
+  for (const [i, r] of rounds.entries()) {
     const old = previous[i];
-    if (r.merged && !before.get(r.startDate)?.merged) events.push('Yhdistetty ' + r.startDate + ' – ' + r.endDate);
-    const rows = byPart[id + '|' + i] || [];
-    const patch = { partitionKey: id, rowKey: String(i) };
-    if (!old || old.startDate !== r.startDate || old.endDate !== r.endDate) {
-      Object.assign(patch, { startDate: r.startDate, endDate: r.endDate, merged: !!r.merged, status: 'open', predictGameId: '' });
+    if (!old) actions.push(['create', r]);
+    else if (old.startDate !== r.startDate || old.endDate !== r.endDate) {
+      actions.push(['update', r, 'Merge', { etag: old.etag }]);
     }
-    if (r.status !== 'settled') {
-      for (const g of rows) {
-        const date = oldDates.get(g.rowKey);
-        if (date && date !== g.date) events.push((g.home + ' – ' + g.away).slice(0,90) + ' ' + date + ' → ' + g.date);
-      }
-      if (old?.fixtureCount !== rows.length) patch.fixtureCount = rows.length;
-    }
-    if (i === 0 || Object.keys(patch).length > 2)
-      actions.push(old ? ['update', patch, 'Merge', { etag: old.etag }] : ['create', patch]);
   }
   for (const r of previous.slice(rounds.length)) {
-    actions.push(['delete', { partitionKey: id, rowKey: r.rowKey }, { etag: r.etag }]);
+    actions.push(['delete', { partitionKey: r.partitionKey, rowKey: r.rowKey }, { etag: r.etag }]);
   }
-  if (!actions.length || actions.length > 100) throw badRequest('Tarkista kauden jaksojen määrä.');
-  settings.lastSync = new Date(now).toISOString();
-  settings.revision = revision;
-  settings.history = [...events.map(text => ({ at: settings.lastSync, text })), ...settings.history].slice(0,30);
-  actions[0][1].scheduleJson = JSON.stringify(settings);
-  await writeFixtures(byPart, oldGames, async () => {
-    try {
-      await transact(T.rounds, actions);
-    } catch (e) {
-      if ([409, 412].includes(e.statusCode))
-        throw badRequest('Ohjelma muuttui päivityksen aikana. Päivitä näkymä ja yritä uudelleen.');
-      throw e;
-    }
-  });
+  if (actions.length > 100) throw badRequest('Tarkista kauden jaksojen määrä.');
+  return actions;
 }
 
-async function syncSeasonGames(seasonId, change) {
+async function syncSeasonGames(seasonId) {
   const data = await workerGet(`/getSeasonGames?season=${encodeURIComponent(seasonId)}`);
   const all = (data && data.games) || [];
   const season = await getEntity(T.season, 'season', seasonId);
@@ -1801,10 +1733,7 @@ async function syncSeasonGames(seasonId, change) {
   });
   let rounds = await getRounds(seasonId);
   const previous = rounds;
-  const now = Date.now();
-  const settings = scheduleSettings(previous);
   const planned = season && canPlan(season);
-  changeSchedule(settings, change, season, rounds, now);
   if (!games.length || games.some(g => !g.id || !/^\d{4}-\d{2}-\d{2}/.test(g.date) ||
       !Number.isFinite(Date.parse(g.date.slice(0,10)))) || new Set(games.map(g => String(g.id))).size !== games.length)
     throw badRequest('Otteluohjelma on tyhjä tai virheellinen. Edellinen ohjelma säilytettiin.');
@@ -1831,7 +1760,7 @@ async function syncSeasonGames(seasonId, change) {
     }
     if (missing.length || await getEntity(T.season, 'scheduleCheck', seasonId))
       await deleteEntity(T.season, 'scheduleCheck', seasonId);
-    rounds = planSchedule(season, previous, games, settings, now, helsinkiMs);
+    rounds = planSchedule(season, previous, games, Date.now(), helsinkiMs);
   } else if (season && season.roundGen && (!keepFriendlies || keepAll)) {
     const last = games.reduce((m,g) => g.date.slice(0,10) > m ? g.date.slice(0,10) : m, '');
     rounds = await ensureRoundsCover(seasonId, last);
@@ -1871,8 +1800,8 @@ async function syncSeasonGames(seasonId, change) {
   await inChunks(rounds.slice(previous.length), 6, async r => {
     oldGames.push(...await listByPartition(T.games, `${seasonId}|${r.rowKey}`));
   });
-  if (planned) await publishSchedule(seasonId, previous, rounds, byPart, oldGames, settings, now);
-  else await writeFixtures(byPart, oldGames);
+  const actions = planned ? scheduleActions(previous, rounds) : [];
+  await writeFixtures(byPart, oldGames, actions.length ? () => transact(T.rounds, actions) : null);
   const upserted = Object.values(byPart).reduce((s, a) => s + a.length, 0);
   return { fetched: all.length, kept: games.length, upserted, skipped, rounds: Object.keys(byPart).length };
 }
@@ -3226,7 +3155,6 @@ async function getSimStatus(seasonId) {
     squadsBuilt,
     resultsLoaded,
     gamesLoaded,
-    schedule: scheduleView(season, rounds),
     simDate: (season && season.simDate) || '',
     autoStep: !!(season && season.autoStep),
     realClock: !!(season && season.realClock),

@@ -30,63 +30,6 @@ const AdminBtn = ({ icon: Icon, label, onClick, busy, disabled, danger }) => (
   </ButtonBase>
 );
 
-const formatSync = value => new Date(value).toLocaleString("fi-FI", {
-  timeZone: "Europe/Helsinki", dateStyle: "short", timeStyle: "short",
-});
-const shortDate = value => value.split("-").slice(1).reverse().join(".") + ".";
-
-function ScheduleSettings({ season, schedule, busy, run }) {
-  const [enabled, setEnabled] = useState(schedule.enabled);
-  const [limit, setLimit] = useState(String(schedule.limit));
-  const save = (extra, message) => run("schedule", "Jaksotus päivitetty", message,
-    { season, revision: schedule.revision, ...extra });
-  const sparse = schedule.rounds.filter(r => r.merged && r.count <= schedule.limit);
-  return (
-    <Stack spacing={1.25} sx={{ mb: 2, p: 2, bgcolor: "var(--color-surface)", borderRadius: "var(--radius-card)" }}>
-      <Typography sx={{ fontWeight: 800 }}>Jaksojen yhdistäminen</Typography>
-      <Row k="Viimeisin onnistunut synkronointi" v={schedule.lastSync ? formatSync(schedule.lastSync) : "Ei vielä tietoa"} />
-      <Typography variant="body2" color="text.secondary">
-        Otteluohjelma näkyy kohdassa Kaikki jaksot. Päivämäärät vahvistuvat 24 tuntia ennen jakson alkua. Ottelusiirrot päivittyvät sen jälkeenkin.
-      </Typography>
-      <label><input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} /> Yhdistä lyhyet jaksot automaattisesti</label>
-      <TextField size="small" type="number" label="Yhdistä, jos otteluita on enintään" value={limit}
-        inputProps={{ min: 0, max: 99, step: 1 }} onChange={e => setLimit(e.target.value)} />
-      <Button variant="outlined" disabled={busy || !/^\d{1,2}$/.test(limit)}
-        onClick={() => save({ mode: "settings", enabled, limit: Number(limit) }, "Laske tulevat jaksot uudelleen näillä asetuksilla?")}>
-        Tallenna ja päivitä jaksot
-      </Button>
-      {sparse.map(r => <Alert key={r.start} severity="warning">Jaksossa {r.no+1} on yhdistämisen jälkeenkin vain {r.count} ottelua.</Alert>)}
-      <details>
-        <summary>Muokkaa tulevia jaksoja</summary>
-        {schedule.rounds.map((r,i) => {
-          const next = schedule.rounds[i+1];
-          const action = (mode, title) => (
-            <Button size="small" disabled={busy} onClick={() => save({ mode, start: r.start },
-              title + " (" + shortDate(r.start) + "–" + shortDate(r.end) + ")? Tulevat jaksot lasketaan uudelleen.")}>{title}</Button>
-          );
-          return (
-            <Box key={r.start} sx={{ pt: 1.5, borderBottom: "1px solid var(--color-surface-divider)" }}>
-              <Typography variant="body2">Jakso {r.no+1} · {shortDate(r.start)}–{shortDate(r.end)}
-                {r.merged && " · yhdistetty"}{r.choice !== "auto" && " · lukittu"}</Typography>
-              {r.choice !== "auto" ? action("auto", "Poista lukitus") : <>
-                {action("lock", "Lukitse")}
-                {r.merged ? action("split", "Erota ja lukitse ensimmäinen") :
-                  next && !next.merged && next.choice === "auto" && action("merge", "Yhdistä seuraavaan ja lukitse")}
-              </>}
-            </Box>
-          );
-        })}
-        {!schedule.rounds.length && <Typography variant="body2">Ei muokattavia jaksoja.</Typography>}
-      </details>
-      <details>
-        <summary>Ottelusiirrot ja jaksojen muutokset</summary>
-        {schedule.history.map((item,i) => <Row key={i} k={formatSync(item.at)} v={item.text} />)}
-        {!schedule.history.length && <Typography variant="body2">Ei kirjattuja muutoksia.</Typography>}
-      </details>
-    </Stack>
-  );
-}
-
 export default function LiigaAdmin() {
   const [status, setStatus] = useState(undefined);
   const [busy, setBusy] = useState("");
@@ -210,9 +153,6 @@ export default function LiigaAdmin() {
       )}
 
       {msg && <Alert severity={msg.type} sx={{ mb: 2 }} onClose={() => setMsg(null)}>{msg.text}</Alert>}
-
-      {s?.schedule && <ScheduleSettings key={s.schedule.revision || s.season} season={s.season}
-        schedule={s.schedule} busy={!!busy} run={run} />}
 
       <Stack spacing={1.25}>
         {/* Sim clock — step the replay a day/week, or let the hourly cron run it */}

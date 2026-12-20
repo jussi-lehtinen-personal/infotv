@@ -1,4 +1,11 @@
 const DAY = 86400000;
+const LOCK_MS = 12 * 60 * 60 * 1000;
+const MERGE_LIMIT = 3;
+
+function beforeLock(startDate, now, helsinkiMs) {
+  return helsinkiMs(startDate) > now + LOCK_MS;
+}
+
 const dayMs = day => Date.parse(day + 'T00:00:00Z');
 const iso = ms => new Date(ms).toISOString().slice(0, 10);
 const nextDay = day => iso(dayMs(day) + DAY);
@@ -10,12 +17,11 @@ function canPlan(season) {
 
 function editable(r, season, now, helsinkiMs) {
   return r.status === 'open' && Number(r.rowKey) > Number(season.currentRound ?? -1)
-    && helsinkiMs(r.startDate) > now + DAY;
+    && beforeLock(r.startDate, now, helsinkiMs);
 }
 
 // Always rebuild the mutable suffix from the season's original cadence.
-// Manual choices are tied to calendar dates, never to shifting round numbers.
-function planSchedule(season, existing, games, settings, now, helsinkiMs) {
+function planSchedule(season, existing, games, now, helsinkiMs) {
   const width = Number(season.roundWeeks) * 7 * DAY;
   const first = existing.findIndex(r => editable(r, season, now, helsinkiMs));
   const prefix = first < 0 ? existing : existing.slice(0, first);
@@ -34,12 +40,9 @@ function planSchedule(season, existing, games, settings, now, helsinkiMs) {
     base.push({ from, to, count });
   }
   const result = prefix.slice();
-  const choices = settings.choices || {};
   for (let i = 0; i < base.length; i++) {
     const a = base[i], b = base[i+1];
-    const choice = choices[a.from];
-    const merge = helsinkiMs(a.from) > now + DAY && !!b && !choices[b.from] && (choice === 'merge' ||
-      (!choice && settings.enabled && a.count <= settings.limit));
+    const merge = !!b && a.count <= MERGE_LIMIT && beforeLock(a.from, now, helsinkiMs);
     const j = result.length;
     const r = { partitionKey: season.rowKey, rowKey: String(j), status: 'open', predictGameId: '',
       startDate: a.from, endDate: merge ? b.to : a.to, merged: merge };
@@ -49,4 +52,4 @@ function planSchedule(season, existing, games, settings, now, helsinkiMs) {
   return result;
 }
 
-module.exports = { canPlan, editable, planSchedule };
+module.exports = { canPlan, beforeLock, planSchedule };
