@@ -22,12 +22,15 @@ app.http('runAhmaliigaTick', {
       if (!season) return { jsonBody: { ok: true, skipped: 'no-season' } };
 
       // LIVE pool: keep the fixture list + roster pool fresh EVERY tick, regardless of
-      // autoStep — the pool fills during the admin-only pre-launch window too. Both are
-      // best-effort (never break the tick) + idempotent. syncSeasonGames = 1 cached worker
-      // call; reconcileCards = a few Jopox fetches, no-op when nothing changed.
+      // autoStep. A failed real-season sync must stop this tick before
+      // scoring. A later successful sync reconciles any interrupted moves.
       let live = null;
       if (season.livePool) {
         const sync = await syncSeasonGames(season.rowKey).catch((e) => ({ error: String(e && e.message || e) }));
+        if (season.realClock && sync.error) {
+          context.log('Ahmaliiga fixture sync failed: ' + sync.error);
+          return { status: 503, jsonBody: { ok: false, skipped: 'sync-failed', simDate: season.simDate || '' } };
+        }
         const rec = await reconcileCards(season.rowKey).catch((e) => ({ error: String(e && e.message || e) }));
         // Lock each played game's defender-bonus position so a later re-tag can't rewrite
         // an already-played game's points (manager-visible points stay stable).

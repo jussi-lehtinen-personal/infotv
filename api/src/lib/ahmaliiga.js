@@ -272,7 +272,7 @@ async function seedSeason(seed) {
     // also drop everything keyed to that removed round (else orphaned scores/results/games)
     await clearPartition(T.scores, `${seasonId}|${r.rowKey}`);
     await clearPartition(T.results, `${seasonId}|${r.rowKey}`);
-    await clearPartition(T.games, gamesKey(seasonId,r));
+    await clearPartition(T.games, `${seasonId}|${r.rowKey}`);
     await clearPartition(T.predictions, `${seasonId}|${r.rowKey}`);
   }
 
@@ -1285,7 +1285,7 @@ async function getRoundList(seasonId, userId) {
     }
     // Every round now carries its games (played OR upcoming) so the schedule is visible
     // at any time — not just after a round settles.
-    const games = shapeGamesForClient(await getRoundGames(seasonId, no, j));
+    const games = shapeGamesForClient(await getRoundGames(seasonId, no));
     out.push({
       no, startDate: j.startDate || '', endDate: j.endDate || '',
       status: j.status || 'open', settled, winner, me, games, merged: !!j.merged,
@@ -1494,9 +1494,8 @@ async function getStanding(seasonId, round, userId) {
 async function loadGames(seasonId, gamesByRound) {
   let rows = 0;
   for (const [j, arr] of Object.entries(gamesByRound || {})) {
-    const existing = await getEntity(T.rounds, seasonId, String(j));
     const ents = (arr || []).map((g) => ({
-      partitionKey: gamesKey(seasonId, existing || { rowKey: j }), rowKey: String(g.gameId),
+      partitionKey: `${seasonId}|${j}`, rowKey: String(g.gameId),
       home: g.home, away: g.away, ahmaHome: !!g.ahmaHome,
       homeLogo: g.homeLogo || '', awayLogo: g.awayLogo || '',
       homeGoals: g.homeGoals, awayGoals: g.awayGoals, date: g.date || '', level: g.level || '',
@@ -1506,14 +1505,8 @@ async function loadGames(seasonId, gamesByRound) {
   return { rounds: Object.keys(gamesByRound || {}).length, rows };
 }
 
-async function getRoundGames(seasonId, round, knownRound) {
-  const r = knownRound || await getEntity(T.rounds, seasonId, String(round));
-  const key = gamesKey(seasonId, r || { rowKey: round });
-  let rows = await listByPartition(T.games, key);
-  if (r && rows.length !== r.fixtureCount && (r.gamesKey || !rows.length)) {
-    const current = await getEntity(T.rounds, seasonId, String(round));
-    if (current && gamesKey(seasonId, current) !== key) rows = await listByPartition(T.games, gamesKey(seasonId, current));
-  }
+async function getRoundGames(seasonId, round) {
+  const rows = await listByPartition(T.games, `${seasonId}|${round}`);
   return rows.map((g) => ({
     gameId: g.rowKey, home: g.home, away: g.away, ahmaHome: !!g.ahmaHome,
     homeLogo: g.homeLogo || '', awayLogo: g.awayLogo || '',
@@ -1699,26 +1692,51 @@ function changeSchedule(settings, change, season, rounds, now) {
   else throw badRequest('Tätä jaksoa ei voi yhdistää tai erottaa.');
 }
 
-const gamesKey = (id, r) => r.gamesKey || id + '|' + r.rowKey;
-const gameIdentity = rows => JSON.stringify(rows.map(({ partitionKey, timestamp, etag, ...g }) =>
-  Object.entries(g).sort(([a],[b]) => a.localeCompare(b))).sort((a,b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
+// Keep the original season|round partition and game ID. A moved game must
+// exist at its destination before the old copy can be removed. Never clear
+// a partition: a concurrent writer may already have added another game.
+async function writeFixtures(byPart, existing, publish) {
+  const batches = Object.values(byPart);
+  const oldByPartition = new Map();
+  for (const g of existing) {
+    if (!oldByPartition.has(g.partitionKey)) oldByPartition.set(g.partitionKey, new Map());
+    oldByPartition.get(g.partitionKey).set(g.rowKey, g);
+  }
+  const desired = new Map(batches.map(rows => [rows[0].partitionKey, new Set(rows.map(g => g.rowKey))]));
+  const stale = existing.filter(g => !desired.get(g.partitionKey)?.has(g.rowKey));
+  await inChunks(batches, 5, rows => {
+    const prior = oldByPartition.get(rows[0].partitionKey);
+    const changed = rows.filter(g => {
+      const old = prior?.get(g.rowKey);
+      return !old || old.homeGoals !== g.homeGoals || old.awayGoals !== g.awayGoals ||
+        Object.keys(g).some(k => old[k] !== g[k]);
+    });
+    return upsertBatch(T.games, changed);
+  });
+  if (publish) await publish();
+  await inChunks(stale, 10, async g => {
+    const { partitionKey, rowKey, etag } = g;
+    try {
+      await transact(T.games, [['delete', { partitionKey, rowKey }, { etag }]]);
+    } catch (e) {
+      if (e.statusCode !== 404) throw e;
+    }
+  });
+}
 
-// Stage only changed fixture sets. Publish pointers, dates, settings and deletions
-// in one conditional Azure transaction so readers never see half a calendar.
 async function publishSchedule(id, previous, rounds, byPart, oldGames, settings, now) {
   const events = [];
   const before = new Map(previous.map(r => [r.startDate, r]));
   const after = new Map(rounds.map(r => [r.startDate, r]));
   for (const r of previous) if (r.merged && !after.get(r.startDate)?.merged)
     events.push('Erotettu ' + r.startDate + ' – ' + r.endDate);
-  const oldDates = new Map(oldGames.flat().map(g => [g.rowKey, g.date]));
-  const actions = [], obsolete = [], uploads = [];
+  const oldDates = new Map(oldGames.map(g => [g.rowKey, g.date]));
+  const actions = [];
   const revision = crypto.randomUUID();
   for (const [i,r] of rounds.entries()) {
     const old = previous[i];
     if (r.merged && !before.get(r.startDate)?.merged) events.push('Yhdistetty ' + r.startDate + ' – ' + r.endDate);
     const rows = byPart[id + '|' + i] || [];
-    const key = old ? gamesKey(id,old) : id + '|' + i;
     const patch = { partitionKey: id, rowKey: String(i) };
     if (!old || old.startDate !== r.startDate || old.endDate !== r.endDate) {
       Object.assign(patch, { startDate: r.startDate, endDate: r.endDate, merged: !!r.merged, status: 'open', predictGameId: '' });
@@ -1729,36 +1747,27 @@ async function publishSchedule(id, previous, rounds, byPart, oldGames, settings,
         if (date && date !== g.date) events.push((g.home + ' – ' + g.away).slice(0,90) + ' ' + date + ' → ' + g.date);
       }
       if (old?.fixtureCount !== rows.length) patch.fixtureCount = rows.length;
-      if (!old || gameIdentity(oldGames[i]) !== gameIdentity(rows)) {
-        patch.gamesKey = id + '|' + i + '|' + revision;
-        if (old) obsolete.push(key);
-        if (rows.length) uploads.push(rows.map(g => ({ ...g, partitionKey: patch.gamesKey })));
-      }
     }
     if (i === 0 || Object.keys(patch).length > 2)
       actions.push(old ? ['update', patch, 'Merge', { etag: old.etag }] : ['create', patch]);
   }
   for (const r of previous.slice(rounds.length)) {
     actions.push(['delete', { partitionKey: id, rowKey: r.rowKey }, { etag: r.etag }]);
-    obsolete.push(gamesKey(id,r));
   }
   if (!actions.length || actions.length > 100) throw badRequest('Tarkista kauden jaksojen määrä.');
   settings.lastSync = new Date(now).toISOString();
   settings.revision = revision;
   settings.history = [...events.map(text => ({ at: settings.lastSync, text })), ...settings.history].slice(0,30);
   actions[0][1].scheduleJson = JSON.stringify(settings);
-  await inChunks(uploads, 5, rows => upsertBatch(T.games, rows));
-  try {
-    await transact(T.rounds, actions);
-  } catch (e) {
-    // Only clean staged batches on a definitive rejection. A timeout may have committed.
-    if ([409, 412].includes(e.statusCode)) {
-      await inChunks(uploads, 5, rows => clearPartition(T.games, rows[0].partitionKey).catch(() => {}));
-      throw badRequest('Ohjelma muuttui päivityksen aikana. Päivitä näkymä ja yritä uudelleen.');
+  await writeFixtures(byPart, oldGames, async () => {
+    try {
+      await transact(T.rounds, actions);
+    } catch (e) {
+      if ([409, 412].includes(e.statusCode))
+        throw badRequest('Ohjelma muuttui päivityksen aikana. Päivitä näkymä ja yritä uudelleen.');
+      throw e;
     }
-    throw e;
-  }
-  await inChunks(obsolete, 5, pk => clearPartition(T.games, pk).catch(() => {}));
+  });
 }
 
 async function syncSeasonGames(seasonId, change) {
@@ -1800,18 +1809,19 @@ async function syncSeasonGames(seasonId, change) {
       !Number.isFinite(Date.parse(g.date.slice(0,10)))) || new Set(games.map(g => String(g.id))).size !== games.length)
     throw badRequest('Otteluohjelma on tyhjä tai virheellinen. Edellinen ohjelma säilytettiin.');
   const oldGames = [];
+  const settled = new Set(previous.filter(r => r.status === 'settled').map(r => r.rowKey));
+  await inChunks(previous.filter(r => !settled.has(r.rowKey)), 6, async r => {
+    oldGames.push(...await listByPartition(T.games, `${seasonId}|${r.rowKey}`));
+  });
   if (planned) {
-    await inChunks(previous.filter(r => r.status !== 'settled'), 6, async r => {
-      oldGames[Number(r.rowKey)] = await listByPartition(T.games, gamesKey(seasonId,r));
-    });
     const incoming = new Set(games.map(g => String(g.id)));
-    const missing = oldGames.flat().filter(g => !incoming.has(g.rowKey));
+    const missing = oldGames.filter(g => !incoming.has(g.rowKey));
     if (missing.length) {
       // A cancellation can disappear entirely. Require the same disappearance
       // in two independent source snapshots before removing a small number.
       const lost = missing.map(g => g.rowKey).sort().join(',');
       const prior = await getEntity(T.season, 'scheduleCheck', seasonId);
-      if (missing.length > Math.max(2, oldGames.flat().length * 0.1) ||
+      if (missing.length > Math.max(2, oldGames.length * 0.1) ||
           missing.some(g => g.homeGoals != null) || lost.length > 20000)
         throw badRequest('Otteluohjelmasta puuttuu pelejä. Tarkista tulospalvelu.');
       if (!prior || prior.lost !== lost || prior.snapshot === data.fetchedAt || !data.fetchedAt) {
@@ -1835,6 +1845,7 @@ async function syncSeasonGames(seasonId, change) {
     const day = String(g.date || '').slice(0, 10);
     const j = roundOfDay(day);
     if (j == null) { skipped++; continue; } // outside every round window
+    if (settled.has(j)) continue;
     const pk = `${seasonId}|${j}`;
     // tulospalvelu returns 0-0 for SCHEDULED games (finished 0), so goals-present ≠ played.
     // Only a completed game (finished 1/2/3 = regulation/OT/shootout) has a real score;
@@ -1853,19 +1864,15 @@ async function syncSeasonGames(seasonId, change) {
     if (scored) { row.homeGoals = g.home_goals; row.awayGoals = g.away_goals; }
     (byPart[pk] = byPart[pk] || []).push(row);
   }
-  if (planned) {
-    if (!Object.keys(byPart).length) throw badRequest('Ei otteluita kauden ajalla.');
-    await publishSchedule(seasonId, previous, rounds, byPart, oldGames, settings, now);
-  } else {
-    for (const r of rounds) {
-      const pk = gamesKey(seasonId, r);
-      const rows = (byPart[seasonId + '|' + r.rowKey] || []).map(g => ({ ...g, partitionKey: pk }));
-      const ids = new Set(rows.map(g => g.rowKey));
-      const stale = (await listByPartition(T.games, pk)).filter(g => !ids.has(g.rowKey));
-      await upsertBatch(T.games, rows);
-      await inChunks(stale, 10, g => deleteEntity(T.games, pk, g.rowKey));
-    }
-  }
+  if (!Object.keys(byPart).length && (oldGames.length || !settled.size))
+    throw badRequest('Päivitettäville jaksoille ei löytynyt otteluita. Edellinen ohjelma säilytettiin.');
+  // A prior interrupted split may have written fixtures for a new round
+  // before the calendar update. Reconcile those rows on retry as well.
+  await inChunks(rounds.slice(previous.length), 6, async r => {
+    oldGames.push(...await listByPartition(T.games, `${seasonId}|${r.rowKey}`));
+  });
+  if (planned) await publishSchedule(seasonId, previous, rounds, byPart, oldGames, settings, now);
+  else await writeFixtures(byPart, oldGames);
   const upserted = Object.values(byPart).reduce((s, a) => s + a.length, 0);
   return { fetched: all.length, kept: games.length, upserted, skipped, rounds: Object.keys(byPart).length };
 }
@@ -3203,7 +3210,7 @@ async function getSimStatus(seasonId) {
   const settled = rounds.filter((j) => j.status === 'settled').length;
   const pendRow = pendingRoundRow(rounds);
   const resultsLoaded = (await listByPartition(T.results, `${seasonId}|0`)).length > 0;
-  const gamesLoaded = (await getRoundGames(seasonId, 0)).length > 0;
+  const gamesLoaded = (await listByPartition(T.games, `${seasonId}|0`)).length > 0;
   // Managers who have actually built a squad (≥1 card) — the real participant count vs.
   // bare registrations (join / stale test managers with no cards).
   const squads = await listEntities(T.squads, "RowKey eq 'current'");
@@ -3266,8 +3273,7 @@ async function refundPenalty(seasonId, userId, round) {
 // removed rounds have no games → no points lost.
 async function pruneRounds(seasonId) {
   const rounds = await getRounds(seasonId);
-  const keys = new Set(rounds.map(r => gamesKey(seasonId, r)));
-  const allGames = (await listEntities(T.games)).filter(g => keys.has(g.partitionKey));
+  const allGames = await listEntities(T.games);
   const gameRounds = new Set();
   for (const g of allGames) { const p = String(g.partitionKey).split('|'); if (p[0] === seasonId) gameRounds.add(Number(p[1])); }
   const maxGameRound = gameRounds.size ? Math.max(...gameRounds) : -1;
@@ -3277,7 +3283,7 @@ async function pruneRounds(seasonId) {
     await deleteEntity(T.rounds, r.partitionKey, r.rowKey);
     await clearPartition(T.scores, `${seasonId}|${r.rowKey}`);   // 0-point score rows
     await clearPartition(T.results, `${seasonId}|${r.rowKey}`);  // per-card results (empty)
-    await clearPartition(T.games, gamesKey(seasonId,r));    // games (none in a pruned round)
+    await clearPartition(T.games, `${seasonId}|${r.rowKey}`);    // games (none in a pruned round)
   }
   const season = await getEntity(T.season, 'season', seasonId);
   if (season && Number(season.currentRound) > maxGameRound) {
